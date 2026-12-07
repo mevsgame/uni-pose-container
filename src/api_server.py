@@ -116,27 +116,69 @@ def _active_skeleton():
     return get_skeleton_spec(_STATE["skeleton_mode"])
 
 
+_STARTUP_LOCK = threading.Lock()
+_STARTUP: dict[str, Any] = {
+    "stage": "initializing",
+    "message": "Starting server...",
+    "started_at": time.monotonic(),
+    "error": None,
+}
+
+
+def _set_startup(stage: str, message: str, error: Optional[str] = None) -> None:
+    with _STARTUP_LOCK:
+        _STARTUP["stage"] = stage
+        _STARTUP["message"] = message
+        _STARTUP["error"] = error
+
+
+def _startup_snapshot() -> dict[str, Any]:
+    with _STARTUP_LOCK:
+        return {
+            "stage": _STARTUP["stage"],
+            "message": _STARTUP["message"],
+            "elapsed_secs": round(max(0.0, time.monotonic() - float(_STARTUP["started_at"])), 1),
+            "error": _STARTUP["error"],
+        }
+
+
+def _background_load_engine() -> None:
+    try:
+        t0 = time.perf_counter()
+        _set_startup("initializing", "Initializing UniPose engine...")
+        engine = UniPoseEngine(
+            model_name=_STATE["configured_model"],
+            skeleton_mode=_STATE["skeleton_mode"],
+        )
+        engine.load(status_cb=_set_startup)
+        _STATE["engine"] = engine
+        _set_startup("ready", "Ready")
+        print(
+            f"[uni-pose-api] Loaded {engine.model_id} on {engine.device} "
+            f"(int8_llm={engine.int8_llm}, skeleton={engine.skeleton.skeleton_name}) "
+            f"in {time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+    except Exception as exc:
+        _set_startup("error", f"Startup failed: {exc}", error=str(exc))
+        print(f"[uni-pose-api] Startup failed: {exc}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if os.environ.get("UNIPOSE_SKIP_MODEL_LOAD", "0") == "1":
+    if os.environ.get("UNIPOSE_SKIP_MODEL_LOAD", "0") == "1" or _STATE.get("engine") is not None:
+        if _STATE.get("engine") is not None:
+            _set_startup("ready", "Ready")
         yield
         return
 
     _get_output_dir(create=True)
     _get_poses_dir(create=True)
-    t0 = time.perf_counter()
-    engine = UniPoseEngine(
-        model_name=_STATE["configured_model"],
-        skeleton_mode=_STATE["skeleton_mode"],
-    )
-    engine.load()
-    _STATE["engine"] = engine
-    print(
-        f"[uni-pose-api] Loaded {engine.model_id} on {engine.device} "
-        f"(int8_llm={engine.int8_llm}, skeleton={engine.skeleton.skeleton_name}) "
-        f"in {time.perf_counter() - t0:.2f}s",
-        flush=True,
-    )
+    with _STARTUP_LOCK:
+        _STARTUP["started_at"] = time.monotonic()
+    _set_startup("initializing", "Starting UniPose background loader...")
+    loader = threading.Thread(target=_background_load_engine, name="unipose-loader", daemon=True)
+    loader.start()
     yield
     _STATE["engine"] = None
 
@@ -479,22 +521,25 @@ def _parse_sampling_options(options: dict[str, Any]) -> tuple[float, float, int,
 def health() -> dict[str, Any]:
     engine = _STATE.get("engine")
     skeleton = _active_skeleton()
+    startup = _startup_snapshot()
     if engine is None:
+        status = "error" if startup["error"] is not None else "loading"
         return {
-            "status": "loading",
+            "status": status,
             "api_version": API_VERSION,
             "provider": PROVIDER_ID,
             "model": _STATE["configured_model"],
             "available_models": list(AVAILABLE_MODELS),
             "device": "cpu",
             "backend": "cpu",
-            "gpu": "loading",
+            "gpu": "error" if status == "error" else "loading",
             "int8_llm": False,
             "quantization": os.environ.get("MOTION_QUANT") or "int8",
             "fps": skeleton.fps,
             "num_joints": skeleton.num_joints,
             "vram_allocated_mb": 0.0,
             "vram_total_mb": 0.0,
+            "startup": startup,
             "capabilities": _capabilities_dict(),
         }
 
@@ -514,6 +559,12 @@ def health() -> dict[str, Any]:
         "num_joints": skeleton.num_joints,
         "vram_allocated_mb": round(alloc_mb, 1),
         "vram_total_mb": round(total_mb, 1),
+        "startup": {
+            "stage": "ready",
+            "message": "Ready",
+            "elapsed_secs": startup["elapsed_secs"],
+            "error": None,
+        },
         "capabilities": _capabilities_dict(),
     }
 
@@ -527,9 +578,15 @@ def skeleton() -> dict[str, Any]:
 def generate(req: GenerateRequest, request: Request) -> Response:
     engine = _STATE.get("engine")
     if engine is None:
+        startup = _startup_snapshot()
+        detail = (
+            f"Startup failed: {startup['error']}"
+            if startup["error"] is not None
+            else f"Model is still loading ({startup['stage']}): {startup['message']}"
+        )
         return JSONResponse(
             status_code=503,
-            content={"detail": "Model is still loading. Retry shortly."},
+            content={"detail": detail},
         )
 
     mode = req.mode if req.mode is not None else "text_to_pose"

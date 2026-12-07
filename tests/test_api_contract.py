@@ -848,8 +848,32 @@ def test_explicit_motion_quant_and_backend_strategy(tmp_path: Path, monkeypatch)
 
 
 def test_health_exposes_quantization(client):
-    test_client, _, _, _, _ = client
+    test_client, _, _, _, engine = client
     health = test_client.get("/health").json()
     assert health["quantization"] in ("bf16", "int8", "int4", "cpu")
+    assert health["startup"]["stage"] == "ready"
+    assert health["startup"]["error"] is None
+
+    # Loading & error startup heartbeat states
+    orig_engine = api_server._STATE["engine"]
+    try:
+        api_server._STATE["engine"] = None
+        api_server._set_startup("downloading", "Downloading Mistral-7B...")
+        h_load = test_client.get("/health").json()
+        assert h_load["status"] == "loading"
+        assert h_load["startup"]["stage"] == "downloading"
+        assert "Downloading" in h_load["startup"]["message"]
+        assert test_client.post("/generate", json={"prompt": "standing"}).status_code == 503
+
+        api_server._set_startup("error", "Startup failed: disk full", error="disk full")
+        h_err = test_client.get("/health").json()
+        assert h_err["status"] == "error"
+        assert h_err["startup"]["error"] == "disk full"
+        r_err = test_client.post("/generate", json={"prompt": "standing"})
+        assert r_err.status_code == 503
+        assert "disk full" in r_err.json()["detail"]
+    finally:
+        api_server._STATE["engine"] = orig_engine
+        api_server._set_startup("ready", "Ready")
 
 

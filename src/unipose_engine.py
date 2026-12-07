@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -257,10 +257,14 @@ class UniPoseEngine:
             pass
         return backend.upper()
 
-    def load(self) -> None:
-        """Install XPU shim if needed, load Mistral LLM (INT8 cache or BF16), and load PoseVQVAE."""
+    def load(self, status_cb: Optional[Callable[[str, str], None]] = None) -> None:
+        """Install XPU shim if needed, load Mistral LLM (INT8/INT4 cache or BF16), and load PoseVQVAE."""
         if self.is_loaded:
             return
+
+        def _report(stage: str, message: str) -> None:
+            if status_cb is not None:
+                status_cb(stage, message)
 
         from xpu_cuda_shim import install_xpu_cuda_shim
 
@@ -276,30 +280,33 @@ class UniPoseEngine:
         self.vqvae_device = str(strategy["vqvae_device"])
 
         if strategy["mode"] in ("int8_gpu", "int8_cpu"):
-            if strategy.get("auto_build_cache"):
-                print(
-                    f"[unipose] MOTION_QUANT=int8 requested and cache missing at {self.cache_dir}; "
-                    "building INT8 cache automatically...",
-                    flush=True,
-                )
-                build_and_save_int8_cache(cache_dir=self.cache_dir, models_dir=self.models_dir)
+            _report("downloading", "Downloading UniPose weights (PoseVQVAE, adapter, Mistral-7B)...")
             vqvae_path = download_pose_vqvae(models_dir=self.models_dir)
+            if strategy.get("auto_build_cache"):
+                _report("quantizing", "Building TorchAO INT8 cache on CPU (one-time)...")
+                build_and_save_int8_cache(cache_dir=self.cache_dir, models_dir=self.models_dir)
+            _report("loading_model", f"Loading INT8 Mistral-7B and PoseVQVAE onto {self.llm_device}...")
             self.llm, self.tokenizer = load_cached_int8_model(
                 cache_dir=self.cache_dir,
                 device=self.llm_device,
             )
         elif strategy["mode"] == "int4_gpu":
             int4_dir = Path(DEFAULT_INT4_CACHE_DIR)
-            if strategy.get("auto_build_cache"):
-                build_and_save_int4_cache(cache_dir=int4_dir, models_dir=self.models_dir)
+            _report("downloading", "Downloading UniPose weights (PoseVQVAE, adapter, Mistral-7B)...")
             vqvae_path = download_pose_vqvae(models_dir=self.models_dir)
+            if strategy.get("auto_build_cache"):
+                _report("quantizing", "Building TorchAO INT4 cache on CPU (one-time)...")
+                build_and_save_int4_cache(cache_dir=int4_dir, models_dir=self.models_dir)
+            _report("loading_model", f"Loading INT4 Mistral-7B and PoseVQVAE onto {self.llm_device}...")
             self.llm, self.tokenizer = load_cached_int4_model(
                 cache_dir=int4_dir,
                 device=self.llm_device,
             )
         else:
+            _report("downloading", "Downloading UniPose weights (PoseVQVAE, adapter, Mistral-7B)...")
             paths = download_all_models(models_dir=self.models_dir)
             vqvae_path = paths["pose_vqvae"]
+            _report("loading_model", f"Merging and loading BF16 Mistral-7B onto {self.llm_device}...")
             self.llm, self.tokenizer = merge_unipose_bf16_on_cpu(
                 base_dir=paths["base_dir"],
                 adapter_dir=paths["adapter_dir"],
@@ -307,12 +314,14 @@ class UniPoseEngine:
             if self.llm_device != "cpu":
                 self.llm.to(self.llm_device)
 
+        _report("loading_model", f"Loading PoseVQVAE onto {self.vqvae_device}...")
         self.pose_vqvae = load_pose_vqvae(
             ckpt_path=vqvae_path,
             device=self.vqvae_device,
             dtype=torch.float32,
         )
         self._sync_device_metadata()
+        _report("ready", "Ready")
 
     def vram_stats(self) -> tuple[float, float, str]:
         """Return `(allocated_mb, total_mb, gpu_name)`."""
