@@ -1,0 +1,49 @@
+services:
+  unipose-xpu:
+    image: uni-pose-container:xpu
+    build:
+      context: .
+      dockerfile: Containerfile.xpu
+    profiles: ["xpu"]
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - keep-groups
+    ports:
+      - "${UNIPOSE_PORT:-8003}:8003"
+    volumes:
+      - ./data:/data
+    environment:
+      - UNIPOSE_MODEL=${UNIPOSE_MODEL:-unipose-mistral-7b}
+      - UNIPOSE_SKELETON=${UNIPOSE_SKELETON:-smplh_22}
+      - UNIPOSE_INT8_GPU=${UNIPOSE_INT8_GPU:-1}
+      - UNIPOSE_LLM_DEVICE=${UNIPOSE_LLM_DEVICE:-}
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+      - HF_TOKEN
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]
+
+  unipose-cuda:
+    image: uni-pose-container:cuda
+    build:
+      context: .
+      dockerfile: Containerfile.cuda
+    profiles: ["cuda"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "${UNIPOSE_PORT:-8003}:8003"
+    volumes:
+      - ./data:/data
+    environment:
+      - UNIPOSE_MODEL=${UNIPOSE_MODEL:-unipose-mistral-7b}
+      - UNIPOSE_SKELETON=${UNIPOSE_SKELETON:-smplh_22}
+      - UNIPOSE_INT8_GPU=${UNIPOSE_INT8_GPU:-1}
+      - UNIPOSE_LLM_DEVICE=${UNIPOSE_LLM_DEVICE:-}
+      - LOCAL_CACHE=${LOCAL_CACHE:-false}
+      - HF_TOKEN
+    entrypoint: ["/app/.venv/bin/python", "/app/api_server.py"]

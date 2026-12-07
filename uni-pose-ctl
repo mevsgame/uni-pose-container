@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_DIR="${ROOT_DIR}/data"
+mkdir -p "${DATA_DIR}/huggingface" "${DATA_DIR}/models" "${DATA_DIR}/int8_cache" "${DATA_DIR}/outputs" "${DATA_DIR}/poses"
+
+if command -v podman >/dev/null 2>&1; then
+  RUNTIME="podman"
+elif command -v docker >/dev/null 2>&1; then
+  RUNTIME="docker"
+else
+  echo "Error: neither podman nor docker is installed." >&2
+  exit 1
+fi
+
+BACKEND="${UNIPOSE_BACKEND:-}"
+if [ -z "${BACKEND}" ]; then
+  if [ -e /dev/dri/renderD128 ] && ! command -v nvidia-smi >/dev/null 2>&1; then
+    BACKEND="xpu"
+  elif command -v nvidia-smi >/dev/null 2>&1; then
+    BACKEND="cuda"
+  else
+    BACKEND="xpu"
+  fi
+fi
+
+IMAGE="uni-pose-container:${BACKEND}"
+PORT="${UNIPOSE_PORT:-8003}"
+
+GPU_FLAGS=()
+if [ "${BACKEND}" = "xpu" ]; then
+  GPU_FLAGS+=(--device /dev/dri)
+  if [ "${RUNTIME}" = "podman" ]; then
+    GPU_FLAGS+=(--group-add keep-groups)
+  fi
+else
+  GPU_FLAGS+=(--gpus all)
+fi
+
+TTY_FLAGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_FLAGS=(-it)
+fi
+
+ENV_FLAGS=()
+for var in UNIPOSE_MODEL UNIPOSE_SKELETON UNIPOSE_HAND_POSE_MODE UNIPOSE_INT8_GPU UNIPOSE_INT8_XPU UNIPOSE_LLM_DEVICE LOCAL_CACHE HF_TOKEN; do
+  if [ -n "${!var:-}" ]; then
+    ENV_FLAGS+=(-e "${var}=${!var}")
+  fi
+done
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  build)
+    target="${1:-${BACKEND}}"
+    exec "${RUNTIME}" build -t "uni-pose-container:${target}" -f "${ROOT_DIR}/Containerfile.${target}" "${ROOT_DIR}"
+    ;;
+  download-models)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/model_downloader.py
+    ;;
+  build-int8)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/int8_model.py
+    ;;
+  serve)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -p "${PORT}:8003" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      --entrypoint /app/.venv/bin/python \
+      "${IMAGE}" /app/api_server.py
+    ;;
+  generate)
+    exec "${RUNTIME}" run --rm "${TTY_FLAGS[@]}" \
+      "${GPU_FLAGS[@]}" \
+      -v "${DATA_DIR}:/data" \
+      "${ENV_FLAGS[@]}" \
+      "${IMAGE}" "$@"
+    ;;
+  health)
+    if command -v curl >/dev/null 2>&1; then
+      exec curl -fsS "http://127.0.0.1:${PORT}/health"
+    else
+      echo "Error: curl is required for 'health'." >&2
+      exit 1
+    fi
+    ;;
+  help|-h|--help)
+    cat <<EOF
+Usage: ./uni-pose-ctl <command> [args]
+
+Commands:
+  build [xpu|cuda]     Build the container image (auto-detects xpu/cuda by default)
+  download-models      Download L-yiheng/UniPose, llava-v1.6-mistral-7b, and best_MPJPE.ckpt into ./data
+  build-int8           Merge UniPose LoRA & quantize Mistral-7B to TorchAO INT8 (~8.5 GiB VRAM)
+  serve                Start the FastAPI pose server on port \${UNIPOSE_PORT:-8003}
+  generate [args...]   Run CLI text-to-pose / pose-edit inside the container
+  health               Query GET http://127.0.0.1:\${UNIPOSE_PORT:-8003}/health
+
+Environment overrides:
+  UNIPOSE_BACKEND=xpu|cuda          Force backend
+  UNIPOSE_PORT=8003                 API port (default: 8003)
+  UNIPOSE_SKELETON=smplh_22|smplh_52 Output skeleton mode (default: smplh_22)
+  UNIPOSE_INT8_GPU=0                Disable INT8 GPU LLM (offload BF16 Mistral-7B to CPU)
+  UNIPOSE_LLM_DEVICE=cpu|gpu        Force Mistral-7B device placement
+  LOCAL_CACHE=true                  Skip online downloads after initial cache population
+EOF
+    ;;
+  *)
+    echo "Unknown command: ${cmd}. Run './uni-pose-ctl help'." >&2
+    exit 1
+    ;;
+esac

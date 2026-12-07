@@ -1,0 +1,47 @@
+FROM python:3.12-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl git && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir uv
+
+WORKDIR /app
+
+RUN uv venv --python 3.12 /app/.venv && \
+    uv pip install --python /app/.venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 && \
+    uv pip install --python /app/.venv/bin/python torchao --no-deps && \
+    uv pip install --python /app/.venv/bin/python \
+        "transformers>=4.49.0,<5.0" \
+        "peft>=0.14.0" \
+        "accelerate>=1.2.0" \
+        "safetensors>=0.4.5" \
+        "sentencepiece>=0.2.0" \
+        "protobuf>=4.25.0" \
+        "huggingface_hub>=0.28.0" \
+        hf_xet \
+        "gdown>=5.2.0" \
+        "numpy>=1.26.0,<2.0" \
+        "scipy>=1.11.0" \
+        "PyYAML>=6.0.2" \
+        fastapi \
+        "uvicorn[standard]" \
+        python-multipart \
+        "pydantic>=2.0" && \
+    rm -rf /root/.cache/uv
+
+COPY src/ /app/
+
+ENV HF_HOME=/data/huggingface
+ENV UNIPOSE_MODELS_DIR=/data/models
+ENV UNIPOSE_INT8_CACHE_DIR=/data/int8_cache
+ENV UNIPOSE_OUTPUT_DIR=/data/outputs
+ENV UNIPOSE_POSES_DIR=/data/poses
+ENV UNIPOSE_MODEL=unipose-mistral-7b
+ENV UNIPOSE_SKELETON=smplh_22
+ENV UNIPOSE_PORT=8003
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+
+EXPOSE 8003
+
+ENTRYPOINT ["/app/.venv/bin/python", "/app/run_unipose.py"]
