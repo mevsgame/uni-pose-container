@@ -23,11 +23,36 @@ from typing import Any, Optional
 from model_downloader import DEFAULT_MODELS_DIR, download_all_models
 
 DEFAULT_INT8_CACHE_DIR = os.environ.get("UNIPOSE_INT8_CACHE_DIR", "/data/int8_cache")
+DEFAULT_INT4_CACHE_DIR = os.environ.get("UNIPOSE_INT4_CACHE_DIR", "/data/int4_cache")
 STATE_DICT_FILENAME = "unipose_mistral_int8_state_dict.pt"
+INT4_STATE_DICT_FILENAME = "unipose_mistral_int4_state_dict.pt"
 META_FILENAME = "unipose_meta.json"
 BASE_VOCAB_SIZE = 32000
 UNIPOSE_VOCAB_SIZE = 34132
 AUTO_CPU_OFFLOAD_VRAM_GIB = 18.0
+VALID_QUANTS: tuple[str, ...] = ("bf16", "int8", "int4", "cpu")
+
+
+def resolve_motion_quant(default: str = "int8") -> str:
+    raw = (os.environ.get("MOTION_QUANT") or "").strip().lower()
+    if not raw:
+        return default
+    if raw not in VALID_QUANTS:
+        raise ValueError(
+            f"Unsupported MOTION_QUANT={raw!r} for UniPose. Expected one of: {list(VALID_QUANTS)}."
+        )
+    return raw
+
+
+def resolve_motion_backend(requested_device: str = "auto") -> str:
+    raw = (os.environ.get("MOTION_BACKEND") or os.environ.get("UNIPOSE_BACKEND") or "").strip().lower()
+    if raw in ("nvidia", "cuda"):
+        return "cuda:0"
+    if raw == "xpu":
+        return "xpu:0"
+    if raw == "cpu":
+        return "cpu"
+    return normalize_device(requested_device)
 
 
 def default_accelerator() -> str:
@@ -72,6 +97,15 @@ def int8_cache_exists(cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR) -> bool:
     p = Path(cache_dir)
     return (
         (p / STATE_DICT_FILENAME).is_file()
+        and (p / "config.json").is_file()
+        and (p / META_FILENAME).is_file()
+    )
+
+
+def int4_cache_exists(cache_dir: str | Path = DEFAULT_INT4_CACHE_DIR) -> bool:
+    p = Path(cache_dir)
+    return (
+        (p / INT4_STATE_DICT_FILENAME).is_file()
         and (p / "config.json").is_file()
         and (p / META_FILENAME).is_file()
     )
@@ -286,66 +320,155 @@ def load_cached_int8_model(
     return model, tokenizer
 
 
+def build_and_save_int4_cache(
+    cache_dir: str | Path = DEFAULT_INT4_CACHE_DIR,
+    models_dir: str | Path = DEFAULT_MODELS_DIR,
+) -> Path:
+    """Download weights, merge UniPose LoRA on CPU, TorchAO INT4-quantize (CUDA/mslk), and save."""
+    import torch
+    try:
+        from torchao.quantization import Int4WeightOnlyConfig, quantize_
+    except Exception as exc:
+        raise RuntimeError(
+            "MOTION_QUANT=int4 requires NVIDIA CUDA with torchao mslk; use 'int8' or 'cpu' on Intel XPU."
+        ) from exc
+
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+
+    paths = download_all_models(models_dir=models_dir, local_files_only=False)
+    model, tokenizer = merge_unipose_bf16_on_cpu(
+        base_dir=paths["base_dir"],
+        adapter_dir=paths["adapter_dir"],
+    )
+
+    t1 = time.perf_counter()
+    print("[unipose-int4] Quantizing transformer linear layers to TorchAO INT4...", flush=True)
+    try:
+        quantize_(
+            model,
+            Int4WeightOnlyConfig(),
+            filter_fn=lambda mod, fqn: isinstance(mod, torch.nn.Linear) and not fqn.endswith("lm_head"),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"MOTION_QUANT=int4 failed ({exc}); use 'int8' or 'cpu' on this backend."
+        ) from exc
+    gc.collect()
+    print(f"[unipose-int4] Quantization finished in {time.perf_counter() - t1:.2f}s.", flush=True)
+
+    model.config.save_pretrained(str(cache_path))
+    tokenizer.save_pretrained(str(cache_path))
+    meta = {
+        "model_id": "unipose-mistral-7b",
+        "quantization": "torchao_int4_weight_only",
+        "bf16_preserved_modules": ["model.embed_tokens", "lm_head"],
+        "vocab_size": int(model.config.vocab_size),
+        "hidden_size": int(model.config.hidden_size),
+    }
+    (cache_path / META_FILENAME).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    torch.save(model.state_dict(), cache_path / INT4_STATE_DICT_FILENAME)
+    return cache_path
+
+
+def load_cached_int4_model(
+    cache_dir: str | Path = DEFAULT_INT4_CACHE_DIR,
+    device: str = "auto",
+):
+    """Instantiate `MistralForCausalLM` on meta device and load cached TorchAO INT4 weights directly to `device`."""
+    import torch
+    from transformers import AutoTokenizer, MistralConfig, MistralForCausalLM
+    from xpu_cuda_shim import suspend_tensor_factory_patches
+
+    cache_path = Path(cache_dir)
+    if not int4_cache_exists(cache_path):
+        raise FileNotFoundError(f"UniPose INT4 cache not found at {cache_path}")
+
+    target_device = normalize_device(device)
+    config = MistralConfig.from_pretrained(str(cache_path))
+    tokenizer = AutoTokenizer.from_pretrained(str(cache_path), use_fast=False)
+
+    with suspend_tensor_factory_patches():
+        with torch.device("meta"):
+            model = MistralForCausalLM(config)
+
+    sd = torch.load(cache_path / INT4_STATE_DICT_FILENAME, weights_only=False, map_location=target_device)
+    model.load_state_dict(sd, assign=True)
+    inner = getattr(model, "model", None)
+    if inner is not None and hasattr(inner, "rotary_emb"):
+        rotary_cls = type(inner.rotary_emb)
+        try:
+            inner.rotary_emb = rotary_cls(config=config).to(target_device)
+        except Exception:
+            pass
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad = False
+    return model, tokenizer
+
+
 def select_runtime_strategy(
     cache_dir: str | Path = DEFAULT_INT8_CACHE_DIR,
     requested_device: str = "auto",
     vram_gib: Optional[float] = None,
+    quant: Optional[str] = None,
+    int4_cache_dir: str | Path = DEFAULT_INT4_CACHE_DIR,
 ) -> dict[str, Any]:
-    """Choose between INT8-on-GPU, BF16-on-GPU, or automatic BF16 CPU fallback on <18 GiB GPUs."""
-    env_dev = os.environ.get("UNIPOSE_LLM_DEVICE", "").strip().lower()
-    int8_enabled = os.environ.get("UNIPOSE_INT8_GPU", os.environ.get("UNIPOSE_INT8_XPU", "1")) != "0"
-    has_cache = int8_cache_exists(cache_dir)
+    """Select explicit runtime strategy from `MOTION_QUANT` (`bf16`/`int8`/`int4`/`cpu`) and `MOTION_BACKEND`."""
+    resolved_quant = resolve_motion_quant() if quant is None else quant
+    if resolved_quant not in VALID_QUANTS:
+        raise ValueError(
+            f"Unsupported quantization {resolved_quant!r} for UniPose. Expected one of: {list(VALID_QUANTS)}."
+        )
 
-    accel = normalize_device(requested_device)
-    if accel == "cpu" or env_dev == "cpu":
+    accel = resolve_motion_backend(requested_device)
+    env_dev = os.environ.get("UNIPOSE_LLM_DEVICE", "").strip().lower()
+    if resolved_quant == "cpu" or accel == "cpu" or env_dev == "cpu":
         return {
-            "mode": "int8_cpu" if (int8_enabled and has_cache and env_dev != "cpu") else "bf16_cpu",
+            "mode": "bf16_cpu",
+            "quantization": "cpu",
             "llm_device": "cpu",
             "vqvae_device": accel if accel != "cpu" else "cpu",
-            "int8_llm": bool(int8_enabled and has_cache and env_dev != "cpu"),
+            "int8_llm": False,
             "cpu_offload": True,
+            "auto_build_cache": False,
         }
 
-    if int8_enabled and has_cache:
+    if resolved_quant == "int8":
         return {
             "mode": "int8_gpu",
+            "quantization": "int8",
             "llm_device": accel,
             "vqvae_device": accel,
             "int8_llm": True,
             "cpu_offload": False,
+            "auto_build_cache": not int8_cache_exists(cache_dir),
         }
 
-    if not int8_enabled:
+    if resolved_quant == "int4":
+        if not accel.startswith("cuda"):
+            raise RuntimeError(
+                "MOTION_QUANT=int4 requires NVIDIA CUDA with torchao mslk; use 'int8' or 'cpu' on Intel XPU."
+            )
         return {
-            "mode": "bf16_cpu",
-            "llm_device": "cpu",
+            "mode": "int4_gpu",
+            "quantization": "int4",
+            "llm_device": accel,
             "vqvae_device": accel,
             "int8_llm": False,
-            "cpu_offload": True,
+            "cpu_offload": False,
+            "auto_build_cache": not int4_cache_exists(int4_cache_dir),
         }
 
-    detected_vram = gpu_total_vram_gib() if vram_gib is None else vram_gib
-    if env_dev == "" and detected_vram is not None and detected_vram < AUTO_CPU_OFFLOAD_VRAM_GIB:
-        print(
-            f"[unipose] GPU VRAM ({detected_vram:.1f} GiB) < {AUTO_CPU_OFFLOAD_VRAM_GIB:.0f} GiB "
-            f"and no INT8 cache at {cache_dir}; auto-enabling CPU fallback for BF16 Mistral-7B "
-            "(run './uni-pose-ctl build-int8' for ~8.5 GiB GPU inference or set UNIPOSE_LLM_DEVICE=gpu).",
-            flush=True,
-        )
-        return {
-            "mode": "bf16_cpu",
-            "llm_device": "cpu",
-            "vqvae_device": accel,
-            "int8_llm": False,
-            "cpu_offload": True,
-        }
-
+    _ = vram_gib
     return {
         "mode": "bf16_gpu",
+        "quantization": "bf16",
         "llm_device": accel,
         "vqvae_device": accel,
         "int8_llm": False,
         "cpu_offload": False,
+        "auto_build_cache": False,
     }
 
 

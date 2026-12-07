@@ -23,9 +23,14 @@ import numpy as np
 import torch
 
 from int8_model import (
+    DEFAULT_INT4_CACHE_DIR,
     DEFAULT_INT8_CACHE_DIR,
+    build_and_save_int4_cache,
+    build_and_save_int8_cache,
+    load_cached_int4_model,
     load_cached_int8_model,
     merge_unipose_bf16_on_cpu,
+    resolve_motion_quant,
     select_runtime_strategy,
 )
 from model_downloader import DEFAULT_MODELS_DIR, download_all_models, download_pose_vqvae
@@ -203,6 +208,7 @@ class UniPoseEngine:
         self.pose_vqvae: Optional[PoseVQVAE] = pose_vqvae
 
         self.int8_llm: bool = False
+        self.quantization: str = resolve_motion_quant()
         self.llm_device: str = "cpu"
         self.vqvae_device: str = "cpu"
         self.device: str = "cpu"
@@ -262,15 +268,33 @@ class UniPoseEngine:
         strategy = select_runtime_strategy(
             cache_dir=self.cache_dir,
             requested_device=self.requested_device,
+            quant=self.quantization,
         )
         self.int8_llm = bool(strategy["int8_llm"])
+        self.quantization = str(strategy["quantization"])
         self.llm_device = str(strategy["llm_device"])
         self.vqvae_device = str(strategy["vqvae_device"])
 
         if strategy["mode"] in ("int8_gpu", "int8_cpu"):
+            if strategy.get("auto_build_cache"):
+                print(
+                    f"[unipose] MOTION_QUANT=int8 requested and cache missing at {self.cache_dir}; "
+                    "building INT8 cache automatically...",
+                    flush=True,
+                )
+                build_and_save_int8_cache(cache_dir=self.cache_dir, models_dir=self.models_dir)
             vqvae_path = download_pose_vqvae(models_dir=self.models_dir)
             self.llm, self.tokenizer = load_cached_int8_model(
                 cache_dir=self.cache_dir,
+                device=self.llm_device,
+            )
+        elif strategy["mode"] == "int4_gpu":
+            int4_dir = Path(DEFAULT_INT4_CACHE_DIR)
+            if strategy.get("auto_build_cache"):
+                build_and_save_int4_cache(cache_dir=int4_dir, models_dir=self.models_dir)
+            vqvae_path = download_pose_vqvae(models_dir=self.models_dir)
+            self.llm, self.tokenizer = load_cached_int4_model(
+                cache_dir=int4_dir,
                 device=self.llm_device,
             )
         else:

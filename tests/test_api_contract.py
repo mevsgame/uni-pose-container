@@ -407,34 +407,37 @@ def test_int8_model_helpers_and_low_vram_auto_cpu_fallback(tmp_path: Path, monke
     stripped = strip_non_lora_keys(raw, valid)
     assert set(stripped.keys()) == {"model.embed_tokens.weight", "lm_head.weight"}
 
-    # Strategy: <18 GiB GPU with no INT8 cache -> auto CPU fallback
+    # Strategy: explicit default int8 with missing cache -> auto-build on first boot
+    monkeypatch.delenv("MOTION_QUANT", raising=False)
+    monkeypatch.delenv("MOTION_BACKEND", raising=False)
     monkeypatch.delenv("UNIPOSE_LLM_DEVICE", raising=False)
-    monkeypatch.delenv("UNIPOSE_INT8_GPU", raising=False)
     empty_cache = tmp_path / "empty_cache"
-    strat_cpu = select_runtime_strategy(cache_dir=empty_cache, requested_device="xpu:0", vram_gib=12.0)
-    assert strat_cpu["mode"] == "bf16_cpu"
-    assert strat_cpu["llm_device"] == "cpu"
-    assert strat_cpu["cpu_offload"] is True
+    strat_default = select_runtime_strategy(cache_dir=empty_cache, requested_device="xpu:0")
+    assert strat_default["mode"] == "int8_gpu"
+    assert strat_default["llm_device"] == "xpu:0"
+    assert strat_default["auto_build_cache"] is True
 
-    # Strategy: >=18 GiB GPU with no INT8 cache -> BF16 GPU
+    # Strategy: explicit bf16 on GPU
     strat_bf16 = select_runtime_strategy(
         cache_dir=empty_cache,
         requested_device="cuda:0",
-        vram_gib=AUTO_CPU_OFFLOAD_VRAM_GIB + 6.0,
+        quant="bf16",
     )
     assert strat_bf16["mode"] == "bf16_gpu"
     assert strat_bf16["llm_device"] == "cuda:0"
+    assert strat_bf16["auto_build_cache"] is False
 
-    # Strategy: INT8 cache present -> INT8 on 12 GiB GPU
+    # Strategy: INT8 cache present -> INT8 on 12 GiB GPU without rebuild
     int8_cache = tmp_path / "int8_cache"
     int8_cache.mkdir()
     (int8_cache / STATE_DICT_FILENAME).write_bytes(b"stub")
     (int8_cache / "config.json").write_text("{}", encoding="utf-8")
     (int8_cache / META_FILENAME).write_text("{}", encoding="utf-8")
-    strat_int8 = select_runtime_strategy(cache_dir=int8_cache, requested_device="xpu:0", vram_gib=12.0)
+    strat_int8 = select_runtime_strategy(cache_dir=int8_cache, requested_device="xpu:0", quant="int8")
     assert strat_int8["mode"] == "int8_gpu"
     assert strat_int8["int8_llm"] is True
     assert strat_int8["llm_device"] == "xpu:0"
+    assert strat_int8["auto_build_cache"] is False
 
 
 def test_engine_text_to_pose_and_pose_edit_with_mock_llm():
@@ -799,4 +802,54 @@ def test_real_mistral_for_causal_lm_bidirectional_pose_decode(tmp_path: Path):
         assert out[0]["posed_joints"].shape == (1, 22, 3)
         assert out[0]["local_rot_mats"].shape == (1, 22, 3, 3)
         assert np.isclose(np.min(out[0]["posed_joints"][0, list(FOOT_JOINT_INDICES), 1]), 0.0, atol=1e-6)
+
+
+def test_explicit_motion_quant_and_backend_strategy(tmp_path: Path, monkeypatch):
+    from int8_model import resolve_motion_backend, resolve_motion_quant, select_runtime_strategy
+
+    monkeypatch.delenv("MOTION_QUANT", raising=False)
+    monkeypatch.delenv("MOTION_BACKEND", raising=False)
+    assert resolve_motion_quant() == "int8"
+
+    monkeypatch.setenv("MOTION_QUANT", "bf16")
+    monkeypatch.setenv("MOTION_BACKEND", "nvidia")
+    assert resolve_motion_quant() == "bf16"
+    assert resolve_motion_backend("auto") == "cuda:0"
+    strat = select_runtime_strategy(cache_dir=tmp_path, requested_device="auto")
+    assert strat["mode"] == "bf16_gpu"
+    assert strat["quantization"] == "bf16"
+    assert strat["llm_device"] == "cuda:0"
+
+    monkeypatch.setenv("MOTION_QUANT", "int8")
+    monkeypatch.setenv("MOTION_BACKEND", "xpu")
+    strat_int8 = select_runtime_strategy(cache_dir=tmp_path, requested_device="auto")
+    assert strat_int8["mode"] == "int8_gpu"
+    assert strat_int8["quantization"] == "int8"
+    assert strat_int8["llm_device"] == "xpu:0"
+    assert strat_int8["auto_build_cache"] is True
+
+    monkeypatch.setenv("MOTION_QUANT", "int4")
+    with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
+        select_runtime_strategy(cache_dir=tmp_path, requested_device="auto")
+
+    monkeypatch.setenv("MOTION_BACKEND", "cuda")
+    strat_int4 = select_runtime_strategy(cache_dir=tmp_path, int4_cache_dir=tmp_path, requested_device="auto")
+    assert strat_int4["mode"] == "int4_gpu"
+    assert strat_int4["auto_build_cache"] is True
+
+    monkeypatch.setenv("MOTION_QUANT", "cpu")
+    strat_cpu = select_runtime_strategy(cache_dir=tmp_path, requested_device="auto")
+    assert strat_cpu["mode"] == "bf16_cpu"
+    assert strat_cpu["llm_device"] == "cpu"
+
+    monkeypatch.setenv("MOTION_QUANT", "int6")
+    with pytest.raises(ValueError, match="Unsupported MOTION_QUANT"):
+        resolve_motion_quant()
+
+
+def test_health_exposes_quantization(client):
+    test_client, _, _, _, _ = client
+    health = test_client.get("/health").json()
+    assert health["quantization"] in ("bf16", "int8", "int4", "cpu")
+
 
