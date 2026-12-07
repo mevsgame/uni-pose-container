@@ -1,12 +1,12 @@
 """Modern `transformers.MistralForCausalLM` inference engine for UniPose (text-to-pose & pose-edit).
 
-Implements UniPose's exact 80-token bidirectional-mask parallel pose decoding loop directly on
+Implements UniPose's 80-token parallel pose-query decoding loop directly on
 `transformers.MistralForCausalLM` — without `llava`, `transformers==4.37.2`, or gated SMPL-H files:
   1. Format `mistral_instruct` prompt (`[INST] ... [/INST]`).
   2. Autoregressively decode until `<pose_id_2048>` (token ID 34048) is emitted.
   3. Append the 80 learned `<pose_query_0..79>` embeddings (`embed_tokens.weight[-80:]`).
-  4. Execute a single forward pass with a 4D additive float attention mask that is causal on the
-     prefix + `<pose_id_2048>` and unmasked (bidirectional) across the 80x80 pose-query block.
+  4. Execute a single causal forward pass (`attention_mask=None`) across the prefix,
+     `<pose_id_2048>`, and the 80 `<pose_query_0..79>` embeddings.
   5. Slice logits at `[:, -80:, 32000:34048]` and run greedy argmax (`temperature == 0`) or seeded
      `temperature` / `top_p` / `top_k` sampling to obtain 80 VQ codebook indices in `[0, 2048)`.
   6. Decode via `PoseVQVAE.decode()` -> `(1, 22, 3, 3)` AMASS rotations -> `Rx(-90 deg)` bridge ->
@@ -89,37 +89,6 @@ def build_pose_edit_prompt(
     pose_str = format_pose_tokens_string(code_indices)
     user_msg = POSE_EDIT_TEMPLATE.format(pose=pose_str, prompt=cleaned)
     return f"[INST] {user_msg} [/INST]"
-
-
-def build_bidirectional_pose_mask(
-    prefix_len: int,
-    num_pose_tokens: int = NUM_POSE_TOKENS,
-    dtype: torch.dtype = torch.float32,
-    device: str | torch.device = "cpu",
-) -> torch.Tensor:
-    """Build `(1, 1, total_len, total_len)` additive float mask matching `PoseGPTFullMask`.
-
-    Layout along sequence length (`total_len = prefix_len + 1 + num_pose_tokens`):
-      - `0 .. prefix_len - 1`: prompt + any generated prefix tokens (strictly causal)
-      - `prefix_len`: `<pose_id_2048>` pose-begin token (strictly causal; does NOT see queries)
-      - `prefix_len + 1 .. total_len - 1`: 80 `<pose_query_0..79>` embeddings (attend to all
-        `0 .. prefix_len` AND bidirectionally across the entire `80 x 80` query block).
-    """
-    if prefix_len < 0:
-        raise ValueError(f"prefix_len must be >= 0, got {prefix_len}.")
-    if num_pose_tokens < 1:
-        raise ValueError(f"num_pose_tokens must be >= 1, got {num_pose_tokens}.")
-
-    total_len = prefix_len + 1 + num_pose_tokens
-    min_val = torch.finfo(dtype).min
-    mask = torch.full((total_len, total_len), min_val, dtype=dtype, device=device)
-    # Lower-triangular causal region (0.0 = allowed to attend)
-    causal = torch.tril(torch.ones((total_len, total_len), dtype=torch.bool, device=device))
-    mask.masked_fill_(causal, 0.0)
-    # Unmask the 80x80 bidirectional pose-query block at the bottom-right corner
-    q_start = prefix_len + 1
-    mask[q_start:, q_start:] = 0.0
-    return mask.unsqueeze(0).unsqueeze(0)
 
 
 def sample_pose_code_indices(
@@ -353,12 +322,11 @@ class UniPoseEngine:
         seed: Optional[int] = None,
         max_prefix_tokens: int = 32,
     ) -> torch.Tensor:
-        """Run prefix decoding until `<pose_id_2048>` then single-pass 80-token bidirectional decode."""
+        """Run prefix decoding until `<pose_id_2048>` then single-pass 80-token causal query decode."""
         assert self.llm is not None and self.tokenizer is not None
 
         embed_tokens = self._embed_tokens_module()
         llm_dev = embed_tokens.weight.device
-        embed_dtype = embed_tokens.weight.dtype
 
         encoded = self.tokenizer(prompt_text, return_tensors="pt")
         input_ids = encoded["input_ids"].to(device=llm_dev, dtype=torch.long)
@@ -397,7 +365,6 @@ class UniPoseEngine:
         if not found_pose_begin:
             prefix_ids = input_ids
 
-        prefix_len = int(prefix_ids.shape[1])
         pose_begin_tensor = torch.tensor([[POSE_BEGIN_TOKEN_ID]], device=llm_dev, dtype=torch.long)
         prefix_with_begin = torch.cat([prefix_ids, pose_begin_tensor], dim=1)  # (1, prefix_len + 1)
 
@@ -406,17 +373,10 @@ class UniPoseEngine:
         full_embeds = torch.cat([prefix_embeds, pose_query_embeds], dim=1)  # (1, total_len, H)
 
         total_len = full_embeds.shape[1]
-        attn_mask_4d = build_bidirectional_pose_mask(
-            prefix_len=prefix_len,
-            num_pose_tokens=NUM_POSE_TOKENS,
-            dtype=embed_dtype,
-            device=llm_dev,
-        )
         position_ids = torch.arange(total_len, device=llm_dev, dtype=torch.long).unsqueeze(0)
 
         pose_out = self.llm(
             inputs_embeds=full_embeds,
-            attention_mask=attn_mask_4d,
             position_ids=position_ids,
             use_cache=False,
             return_dict=True,

@@ -67,7 +67,6 @@ from unipose_engine import (  # noqa: E402
     POSE_CODEBOOK_SIZE,
     UNIPOSE_VOCAB_SIZE,
     UniPoseEngine,
-    build_bidirectional_pose_mask,
     build_pose_edit_prompt,
     build_text_to_pose_prompt,
     format_pose_tokens_string,
@@ -107,7 +106,7 @@ class MockMistralForUniPose(nn.Module):
         with torch.no_grad():
             g = torch.Generator().manual_seed(123)
             self.embed_tokens.weight.copy_(torch.randn(vocab_size, hidden_size, generator=g) * 0.1)
-        self.recorded_masks: list[torch.Tensor] = []
+        self.recorded_masks: list[Optional[torch.Tensor]] = []
         self.recorded_prompts_lens: list[int] = []
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -132,8 +131,7 @@ class MockMistralForUniPose(nn.Module):
             return SimpleNamespace(logits=logits, past_key_values=None)
 
         assert inputs_embeds is not None
-        assert attention_mask is not None
-        self.recorded_masks.append(attention_mask.detach().clone())
+        self.recorded_masks.append(attention_mask.detach().clone() if attention_mask is not None else None)
         bs, seq_len, _ = inputs_embeds.shape
         self.recorded_prompts_lens.append(seq_len)
 
@@ -361,26 +359,11 @@ def test_pose_vqvae_encode_decode_forward_and_ckpt_loading(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 3. Bidirectional attention mask, sampling, int8 helpers & engine tests
+# 3. Seeded sampling, int8 helpers & engine tests
 # ---------------------------------------------------------------------------
 
 
-def test_bidirectional_pose_mask_and_seeded_sampling():
-    prefix_len = 12
-    mask = build_bidirectional_pose_mask(prefix_len=prefix_len, num_pose_tokens=80)
-    total_len = prefix_len + 1 + 80
-    assert mask.shape == (1, 1, total_len, total_len)
-
-    m = mask[0, 0]
-    # Prefix tokens are strictly causal
-    assert m[0, 0] == 0.0
-    assert m[0, 1] < -1e20
-    # <pose_id_2048> at index `prefix_len` attends to prefix + itself, NOT to the 80 queries
-    assert torch.all(m[prefix_len, : prefix_len + 1] == 0.0)
-    assert torch.all(m[prefix_len, prefix_len + 1 :] < -1e20)
-    # All 80 pose queries attend to full prefix + <pose_id_2048> + bidirectionally to ALL 80 queries
-    assert torch.all(m[prefix_len + 1 :, :] == 0.0)
-
+def test_seeded_sampling_determinism_and_diversity():
     # Seeded sampling determinism & diversity
     g = torch.Generator().manual_seed(77)
     logits = torch.randn(1, 80, 2048, generator=g)
@@ -460,7 +443,7 @@ def test_engine_text_to_pose_and_pose_edit_with_mock_llm():
     assert len(res) == 1
     assert res[0]["posed_joints"].shape == (1, 22, 3)
     assert len(mock_llm.recorded_masks) == 1
-    assert mock_llm.recorded_masks[0].ndim == 4
+    assert mock_llm.recorded_masks[0] is None
 
     # pose_edit accepting 52-joint input (auto-sliced to 22 + Rx(+90) -> PoseVQVAE.encode)
     with np.load(io.BytesIO(_make_canonical_npz_bytes(num_joints=52, num_frames=1))) as src:
@@ -753,7 +736,7 @@ def test_pad_or_slice_smplh_52_hand_modes():
     assert np.allclose(sliced, eye_22, atol=1e-6)
 
 
-def test_real_mistral_for_causal_lm_bidirectional_pose_decode(tmp_path: Path):
+def test_real_mistral_for_causal_lm_causal_pose_decode(tmp_path: Path):
     transformers = pytest.importorskip("transformers")
     from int8_model import build_mistral_config_from_llava_json
 

@@ -6,7 +6,7 @@ Supports **single-frame 3D human pose generation (`text_to_pose`)** and **instru
 
 ## Highlights
 
-- **Pure PyTorch + Modern `transformers.MistralForCausalLM`**: Vendors UniPose's 22-joint `PoseVQVAE` (`TokenHMREncoder` + `TokenHMRDecoder` + `QuantizeEMAReset`) and implements the 80-token bidirectional-mask parallel pose decoding loop directly on `MistralForCausalLM`.
+- **Pure PyTorch + Modern `transformers.MistralForCausalLM`**: Vendors UniPose's 22-joint `PoseVQVAE` (`TokenHMREncoder` + `TokenHMRDecoder` + `QuantizeEMAReset`) and implements the 80-token parallel pose-query decoding loop directly on `MistralForCausalLM`.
 - **Fixes upstream GitHub #4**: Loads base `liuhaotian/llava-v1.6-mistral-7b` (`vocab=32000`), resizes embeddings to `34132`, strips `base_model.model.` from `non_lora_trainables.bin`, and merges `L-yiheng/UniPose` PEFT LoRA (`r=64`).
 - **Fits in 12 GB VRAM (Arc B580 XPU / RTX 3060+ CUDA)**: TorchAO `Int8WeightOnlyConfig()` keeps `embed_tokens` and `lm_head` in BF16 while quantizing transformer linear layers (~8.2–8.5 GB total VRAM). Automatically falls back to CPU offload for BF16 Mistral-7B when GPU VRAM < 18 GiB and no INT8 cache exists.
 - **Canonical `motion-api/v1` Wire Contract**:
